@@ -24,7 +24,7 @@ from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.text import Label as CoreLabel
 from kivy.core.window import Window
-from kivy.graphics import Color, Ellipse, Line, Rectangle
+from kivy.graphics import Color, Ellipse, Line, Rectangle, RoundedRectangle, Triangle
 from kivy.graphics.instructions import InstructionGroup
 from kivy.metrics import dp, sp
 from kivy.resources import resource_find
@@ -671,6 +671,22 @@ class IconButton(FlatButton):
                 stroke([lens_x + lens_r * 0.72, lens_y - lens_r * 0.72,
                         cx + size * 0.85, cy - size * 0.85],
                        width=weight * 1.35)
+            elif icon in ("arrow-left", "back"):
+                stroke([cx + size * 0.88, cy, cx - size * 0.78, cy])
+                stroke([cx - size * 0.18, cy + size * 0.68,
+                        cx - size * 0.88, cy,
+                        cx - size * 0.18, cy - size * 0.68])
+            elif icon in ("undo", "redo"):
+                f = -1 if icon == "redo" else 1   # redo is the mirror image
+                stroke([cx - f * size * 0.50, cy + size * 0.78,
+                        cx - f * size * 0.90, cy + size * 0.38,
+                        cx - f * size * 0.50, cy - size * 0.02])
+                stroke([cx - f * size * 0.90, cy + size * 0.38,
+                        cx + f * size * 0.35, cy + size * 0.38,
+                        cx + f * size * 0.82, cy + size * 0.02,
+                        cx + f * size * 0.82, cy - size * 0.36,
+                        cx + f * size * 0.35, cy - size * 0.76,
+                        cx - f * size * 0.30, cy - size * 0.76])
             elif icon == "refresh":
                 stroke([cx + size * 0.68, cy + size * 0.35,
                         cx + size * 0.68, top,
@@ -920,13 +936,17 @@ class SmartCodeInput(CodeInput):
 
     A quick tap places the cursor and opens the keyboard. Dragging scrolls in
     both directions (with a little momentum) without touching the keyboard.
-    Press-and-hold selects the word under the finger, then lets Kivy's
-    selection handles and drag-selection behaviour take over.
+    Press-and-hold selects the word under the finger; SelectionHandles then
+    lets the user drag either end, and the edit bar offers cut/copy/paste.
     """
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._keyboard_retry_pending = False
+        # Set by the app: handle overlay and tap / long-press listeners.
+        self.ide_handles = None
+        self.tap_listener = None
+        self.long_press_listener = None
         self.ide_rows = 1
         self.ide_cols = 0
         self.ide_vel = [0, 0]
@@ -1176,9 +1196,12 @@ class SmartCodeInput(CodeInput):
             touch.ud["ide_hold_pos"] = tuple(touch.pos)
             CodeInput.on_touch_down(self, touch)
             Clock.schedule_once(
-                lambda _dt: self.select_word_at_touch(*touch.ud["ide_hold_pos"]),
-                0.05,
-            )
+                partial(self._finish_long_press, touch.ud["ide_hold_pos"]), 0.05)
+
+    def _finish_long_press(self, pos, dt):
+        selected = self.select_word_at_touch(*pos)
+        if not selected and self.long_press_listener is not None:
+            self.long_press_listener()   # nothing to select: offer edit tools
 
     def _cursor_index_at_touch(self, x, y):
         """Translate a screen touch into a safe index in the editor text."""
@@ -1237,6 +1260,8 @@ class SmartCodeInput(CodeInput):
             while end < len(text) and is_word_char(text[end]):
                 end += 1
         else:
+            if text[index].isspace():
+                return False      # blank space: nothing sensible to select
             start, end = index, index + 1
 
         try:
@@ -1264,6 +1289,8 @@ class SmartCodeInput(CodeInput):
             touch.ud["ide_axis"] = "x" if ax > 1.6 * ay else (
                 "y" if ay > 1.6 * ax else None)
             touch.ud["ide_mode"] = "scroll"
+            if self.ide_handles is not None:
+                self.ide_handles.on_scroll_start()
             dx, dy = touch.x - sx, touch.y - sy  # catch up on the slop distance
         else:
             dx, dy = touch.dx, touch.dy
@@ -1294,6 +1321,8 @@ class SmartCodeInput(CodeInput):
             CodeInput.on_touch_up(self, touch)
             self.focus = True
             Clock.schedule_once(self.ensure_soft_keyboard, 0.12)
+            if self.tap_listener is not None:
+                self.tap_listener()
         elif mode == "forwarded":
             CodeInput.on_touch_up(self, touch)
             self.focus = True
@@ -1302,6 +1331,313 @@ class SmartCodeInput(CodeInput):
             self._start_fling()
         touch.ungrab(self)
         return True
+
+
+class SelectionHandles(Widget):
+    """Draggable cursor and selection handles, drawn over the editor.
+
+    Kivy's own handles are positioned once and never follow the custom
+    scrolling used by SmartCodeInput, so they were left behind on screen when
+    the text moved. These are recomputed from the text position every time
+    the editor scrolls, so they always stay attached to the text.
+
+    Dragging a handle moves the cursor or one end of the selection, scrolls
+    the editor when the finger nears an edge, and shows a small loupe above
+    the finger with the text around the cursor (the finger hides it).
+    """
+
+    LOUPE_CHARS = 8
+
+    def __init__(self, editor, ide, **kwargs):
+        super().__init__(size_hint=(None, None), size=(0, 0), **kwargs)
+        self.editor = editor
+        self.ide = ide
+        self.mode = "hidden"      # "cursor" while the cursor drop is showing
+        self.drag = None
+        self._idle_event = None
+        self._scroll_event = None
+        self._loupe_geom = None
+        self.group = InstructionGroup()
+        self.canvas.add(self.group)
+        self.loupe = Label(
+            text="", font_name=editor.font_name, font_size=editor.font_size,
+            color=C_TEXT, size_hint=(None, None), halign="left",
+            valign="middle", opacity=0,
+        )
+        self.add_widget(self.loupe)
+        self._trigger = Clock.create_trigger(self.redraw, 0)
+        editor.bind(
+            cursor=self.schedule, scroll_x=self.schedule,
+            scroll_y=self.schedule, pos=self.schedule, size=self.schedule,
+            padding=self.schedule, font_size=self.schedule,
+            selection_text=self.schedule, text=self._on_text,
+            focus=self._on_focus,
+        )
+
+    # -- state ---------------------------------------------------------
+    def schedule(self, *args):
+        self._trigger()
+
+    def show_cursor(self):
+        """Show the cursor drop (after a tap); it fades away when idle."""
+        self.mode = "cursor"
+        self._restart_idle()
+        self.schedule()
+
+    def hide_cursor(self, *args):
+        self.mode = "hidden"
+        self._cancel_idle()
+        self.schedule()
+
+    def _restart_idle(self):
+        self._cancel_idle()
+        self._idle_event = Clock.schedule_once(self.hide_cursor, 3.0)
+
+    def _cancel_idle(self):
+        if self._idle_event is not None:
+            self._idle_event.cancel()
+            self._idle_event = None
+
+    def on_scroll_start(self):
+        # The selection handles keep following the text; the lone cursor
+        # drop just gets out of the way while the page is moving.
+        if self.drag is None and not self.editor.selection_text:
+            self.hide_cursor()
+
+    def _on_text(self, *args):
+        if self.drag is None and not self.editor.selection_text:
+            self.hide_cursor()
+        self.schedule()
+
+    def _on_focus(self, editor, focused):
+        if not focused:
+            self.hide_cursor()
+
+    def _selection_range(self):
+        ed = self.editor
+        try:
+            first, last = ed.selection_from, ed.selection_to
+        except Exception:
+            first, last = ed._selection_from, ed._selection_to
+        return (min(first, last), max(first, last))
+
+    def _active_handles(self):
+        ed = self.editor
+        if ed.selection_text:
+            start, end = self._selection_range()
+            return [("start", start), ("end", end)]
+        cursor_drag = self.drag is not None and self.drag["kind"] == "cursor"
+        if self.mode == "cursor" or cursor_drag:
+            return [("cursor", ed.cursor_index())]
+        return []
+
+    # -- geometry ------------------------------------------------------
+    def _metrics(self):
+        ed = self.editor
+        line_h = ed.line_height + ed.line_spacing
+        char_w = getattr(ed, "ide_char_w", 0)
+        if line_h <= 0 or char_w <= 0 or ed.width <= 0 or ed.height <= 0:
+            return None
+        win_x, win_y = ed.to_window(ed.x, ed.y)
+        return line_h, char_w, win_x, win_y
+
+    def index_xy(self, index):
+        """Window position of a text index: (x, line_bottom, line_h, visible)."""
+        metrics = self._metrics()
+        if metrics is None:
+            return None
+        line_h, char_w, win_x, win_y = metrics
+        ed = self.editor
+        col, row = ed.get_cursor_from_index(index)
+        lines = ed.text.split("\n")
+        row = max(0, min(row, len(lines) - 1))
+        tab_width = max(1, int(getattr(ed, "tab_width", 4) or 4))
+        visual_col = len(lines[row][:col].expandtabs(tab_width))
+        x = win_x + ed.padding[0] + visual_col * char_w - ed.scroll_x
+        top0 = win_y + ed.height - ed.padding[1] + ed.scroll_y
+        line_bottom = top0 - (row + 1) * line_h
+        visible = (line_bottom + line_h > win_y
+                   and line_bottom < win_y + ed.height
+                   and win_x - 1 <= x <= win_x + ed.width + 1)
+        return x, line_bottom, line_h, visible
+
+    @staticmethod
+    def _shape(kind, x, line_bottom):
+        """(center_x, center_y, radius) of a handle hanging from the text."""
+        radius = dp(9)
+        if kind == "start":
+            return x - radius, line_bottom - radius, radius
+        if kind == "end":
+            return x + radius, line_bottom - radius, radius
+        return x, line_bottom - radius * 1.55, radius
+
+    # -- drawing -------------------------------------------------------
+    def redraw(self, *args):
+        self.group.clear()
+        for kind, index in self._active_handles():
+            placed = self.index_xy(index)
+            if placed is None or not placed[3]:
+                continue
+            self._draw_handle(kind, placed[0], placed[1])
+        showing_loupe = self.drag is not None and self._loupe_geom is not None
+        if showing_loupe:
+            self._draw_loupe()
+        self.loupe.opacity = 1 if showing_loupe else 0
+
+    def _draw_handle(self, kind, x, line_bottom):
+        cx, cy, radius = self._shape(kind, x, line_bottom)
+        self.group.add(Color(*C_ACCENT))
+        self.group.add(Ellipse(pos=(cx - radius, cy - radius),
+                               size=(radius * 2, radius * 2)))
+        if kind == "start":      # corner points at the start of the selection
+            self.group.add(Rectangle(pos=(cx, cy), size=(radius, radius)))
+        elif kind == "end":
+            self.group.add(Rectangle(pos=(cx - radius, cy), size=(radius, radius)))
+        else:                    # cursor: a drop pointing up at the caret
+            self.group.add(Triangle(points=[
+                x, line_bottom,
+                x - radius * 0.85, cy + radius * 0.55,
+                x + radius * 0.85, cy + radius * 0.55]))
+
+    def _draw_loupe(self):
+        bx, by, width, height, caret_x = self._loupe_geom
+        self.group.add(Color(0.13, 0.14, 0.19, 0.98))
+        self.group.add(RoundedRectangle(pos=(bx, by), size=(width, height),
+                                        radius=[dp(8)]))
+        self.group.add(Color(*C_ACCENT))
+        self.group.add(Rectangle(pos=(caret_x, by + dp(7)),
+                                 size=(dp(2), height - dp(14))))
+
+    def _update_loupe(self, touch, index):
+        ed = self.editor
+        metrics = self._metrics()
+        if metrics is None:
+            self._loupe_geom = None
+            return
+        char_w = metrics[1]
+        n = self.LOUPE_CHARS
+        col, row = ed.get_cursor_from_index(index)
+        lines = ed.text.split("\n")
+        row = max(0, min(row, len(lines) - 1))
+        tab_width = max(1, int(getattr(ed, "tab_width", 4) or 4))
+        visual_col = len(lines[row][:col].expandtabs(tab_width))
+        line = lines[row].expandtabs(tab_width)
+        snippet = (" " * max(0, n - visual_col)
+                   + line[max(0, visual_col - n): visual_col + n + 1])
+        pad = dp(8)
+        width = (2 * n + 1) * char_w + 2 * pad
+        height = dp(38)
+        bx = min(max(touch.x - width / 2, dp(4)), Window.width - width - dp(4))
+        by = min(touch.y + dp(70), Window.height - height - dp(30))
+        self._loupe_geom = (bx, by, width, height, bx + pad + n * char_w)
+        self.loupe.text = snippet
+        self.loupe.size = (width - 2 * pad, height)
+        self.loupe.text_size = self.loupe.size
+        self.loupe.pos = (bx + pad, by)
+
+    # -- touch ---------------------------------------------------------
+    def on_touch_down(self, touch):
+        if self.drag is not None:
+            return False
+        if str(getattr(touch, "button", "left")).startswith("scroll"):
+            return False
+        best = None
+        for kind, index in self._active_handles():
+            placed = self.index_xy(index)
+            if placed is None or not placed[3]:
+                continue
+            cx, cy, _radius = self._shape(kind, placed[0], placed[1])
+            dist = ((touch.x - cx) ** 2 + (touch.y - cy) ** 2) ** 0.5
+            if dist <= dp(30) and (best is None or dist < best[0]):
+                best = (dist, kind, index, placed)
+        if best is None:
+            return False
+        _dist, kind, index, placed = best
+        x, line_bottom, line_h, _visible = placed
+        start, end = (self._selection_range() if self.editor.selection_text
+                      else (index, index))
+        anchor = end if kind == "start" else start
+        self.drag = {
+            "kind": kind, "touch": touch, "moved": False,
+            "origin": tuple(touch.pos), "anchor": anchor,
+            # keep the grab point steady: the text under the finger is the
+            # text at the handle's own line and column, not under the fingertip
+            "dx": x - touch.x, "dy": (line_bottom + line_h / 2) - touch.y,
+        }
+        touch.grab(self)
+        self._cancel_idle()
+        self.editor._stop_fling()
+        self._scroll_event = Clock.schedule_interval(self._autoscroll, 1 / 30.0)
+        self._apply_drag()
+        return True
+
+    def on_touch_move(self, touch):
+        if self.drag is None or touch.grab_current is not self:
+            return False
+        origin = self.drag["origin"]
+        if (abs(touch.x - origin[0]) > dp(6)
+                or abs(touch.y - origin[1]) > dp(6)):
+            self.drag["moved"] = True
+        self._apply_drag()
+        return True
+
+    def on_touch_up(self, touch):
+        if self.drag is None or touch.grab_current is not self:
+            return False
+        drag, self.drag = self.drag, None
+        touch.ungrab(self)
+        if self._scroll_event is not None:
+            self._scroll_event.cancel()
+            self._scroll_event = None
+        self._loupe_geom = None
+        if drag["kind"] == "cursor":
+            if drag["moved"]:
+                self._restart_idle()
+            else:
+                self.ide.toggle_edit_pin()   # tapping the drop opens edit mode
+        self.schedule()
+        return True
+
+    def _apply_drag(self):
+        drag = self.drag
+        if drag is None:
+            return
+        ed = self.editor
+        touch = drag["touch"]
+        index = ed._cursor_index_at_touch(touch.x + drag["dx"],
+                                          touch.y + drag["dy"])
+        if drag["kind"] == "cursor":
+            ed.cancel_selection()
+        else:
+            first, last = sorted((drag["anchor"], index))
+            if first == last:
+                ed.cancel_selection()
+            else:
+                ed.select_text(first, last)
+        ed.cursor = ed.get_cursor_from_index(index)
+        self._update_loupe(touch, index)
+        self.schedule()
+
+    def _autoscroll(self, dt):
+        drag = self.drag
+        if drag is None:
+            return
+        ed = self.editor
+        touch = drag["touch"]
+        win_x, win_y = ed.to_window(ed.x, ed.y)
+        edge = dp(56)
+        step = dp(12)
+        dx = dy = 0
+        if touch.y > win_y + ed.height - edge:
+            dy = -step * min(1.0, (touch.y - (win_y + ed.height - edge)) / edge + 0.25)
+        elif touch.y < win_y + edge:
+            dy = step * min(1.0, ((win_y + edge) - touch.y) / edge + 0.25)
+        if touch.x > win_x + ed.width - edge:
+            dx = -step * min(1.0, (touch.x - (win_x + ed.width - edge)) / edge + 0.25)
+        elif touch.x < win_x + edge:
+            dx = step * min(1.0, ((win_x + edge) - touch.x) / edge + 0.25)
+        if (dx or dy) and ed._scroll_by(dx, dy):
+            self._apply_drag()   # the text moved under the finger
 
 
 class BracketMatcher:
@@ -1829,6 +2165,11 @@ class PythonIDE(App):
         self.search_anchor = 0
         self.last_query = ""
         self._search_busy = False
+        # Edit mode: a contextual top bar replaces the app bar during selection
+        self.edit_bar = None
+        self.edit_bar_visible = False
+        self.edit_pinned = False
+        self._edit_sync_trigger = Clock.create_trigger(self._sync_edit_bar, 0)
         self._keyboard_visible = False
 
         # Route print()/stderr from the running program to the console.
@@ -1841,7 +2182,8 @@ class PythonIDE(App):
         self.root_layout = root
         paint(root, C_BG)
 
-        root.add_widget(self.build_app_bar())
+        self.app_bar = self.build_app_bar()
+        root.add_widget(self.app_bar)
         root.add_widget(divider())
         root.add_widget(self.build_file_tabs())
         root.add_widget(self.build_editor_area())
@@ -1856,6 +2198,12 @@ class PythonIDE(App):
         self.editor.bind(text=self.on_editor_text, cursor=self.update_cursor)
         self.editor.bind(focus=self.on_editor_focus)
         self.editor.bind(text=self._on_search_editor_text)
+        self.editor.bind(selection_text=self._queue_edit_sync,
+                         text=self._queue_edit_sync)
+        self.selection_handles = SelectionHandles(self.editor, self)
+        self.editor.ide_handles = self.selection_handles
+        self.editor.tap_listener = self.on_editor_tap
+        self.editor.long_press_listener = self.on_editor_long_press_blank
         self.editor.bind(text=self.update_suggestions,
                          cursor=self.update_suggestions,
                          selection_text=self.update_suggestions)
@@ -1872,6 +2220,7 @@ class PythonIDE(App):
         self.update_cursor()
         Clock.schedule_once(self.update_suggestions, 0)
         Clock.schedule_once(self.check_storage_prompt, 1.5)
+        Clock.schedule_once(self._attach_handles, 0)
         return root
 
     def build_app_bar(self):
@@ -1981,8 +2330,12 @@ class PythonIDE(App):
             extra["do_wrap"] = False  # keep one visual row per line number
         if hasattr(TextInput, "keyboard_suggestions"):
             extra["keyboard_suggestions"] = False  # no autocorrect in code
+        # Kivy's own handles and Cut/Copy/Paste bubble are replaced by
+        # SelectionHandles and the edit bar (they don't follow our scrolling).
         if hasattr(TextInput, "use_handles"):
-            extra["use_handles"] = True  # draggable selection handles on mobile
+            extra["use_handles"] = False
+        if hasattr(TextInput, "use_bubble"):
+            extra["use_bubble"] = False
 
         self.editor = SmartCodeInput(
             text=SAMPLE_CODE,
@@ -2166,6 +2519,9 @@ class PythonIDE(App):
             return True
         if self.popup is not None:
             self.close_popup()
+            return True
+        if self.edit_bar_visible:
+            self.exit_edit_mode()
             return True
         if self.search_panel is not None and self.search_panel.parent is not None:
             self.close_search()
@@ -3063,35 +3419,158 @@ class PythonIDE(App):
         content.add_widget(close)
         popup.open()
 
-    def show_edit_menu(self, instance=None):
-        """Open clipboard and selection actions without shrinking the editor."""
-        content = BoxLayout(orientation="vertical", padding=dp(12),
-                            spacing=dp(7))
-        popup = self.open_popup(
-            "Edit", content, size_hint=(0.82, None), height=dp(340)
+    # ------------------------------------------------------------------
+    # Edit mode: a contextual bar (select all, cut, copy, paste, undo, redo)
+    # that replaces the top bar while text is selected, like Pydroid.
+    # ------------------------------------------------------------------
+    def _ensure_edit_bar(self):
+        if self.edit_bar is not None:
+            return self.edit_bar
+        bar = BoxLayout(size_hint_y=None, height=dp(42),
+                        padding=[dp(6), dp(3), dp(6), dp(3)], spacing=dp(4))
+        paint(bar, C_BAR)
+        with bar.canvas.after:
+            Color(*C_ACCENT)
+            underline = Rectangle(pos=bar.pos, size=(bar.width, dp(2)))
+        bar.bind(
+            pos=lambda w, v: setattr(underline, "pos", w.pos),
+            size=lambda w, v: setattr(underline, "size", (w.width, dp(2))),
         )
-        actions = (
-            ("Select all", "select-all", self.select_all_text),
-            ("Select word", "text", self.select_word_at_cursor),
-            ("Cut", "cut", self.cut_selection),
-            ("Copy", "copy", self.copy_selection),
-            ("Paste", "clipboard", self.paste_clipboard),
-        )
-        for label, icon, callback in actions:
-            button = IconButton(
-                icon, text=label, bg=C_BTN, size_hint_y=None, height=dp(48),
-                padding=[dp(42), 0],
-            )
-            button.bind(on_release=partial(self._dialog_action, popup, callback))
-            content.add_widget(button)
 
-        close = IconButton(
-            "x", label="Close", bg=C_BAR,
-            size_hint_x=None, width=dp(44), size_hint_y=None, height=dp(40),
-        )
-        close.bind(on_release=lambda *args: popup.dismiss())
-        content.add_widget(close)
-        popup.open()
+        def tool(icon, label, callback):
+            button = IconButton(icon, label=label, bg=C_BAR,
+                                size_hint=(None, 1), width=dp(46))
+            button.bind(on_release=lambda *args: callback())
+            return button
+
+        self.edit_back_btn = tool("arrow-left", "Close edit mode", self.exit_edit_mode)
+        self.edit_all_btn = tool("select-all", "Select all", self.edit_select_all)
+        self.edit_cut_btn = tool("cut", "Cut", self.edit_cut)
+        self.edit_copy_btn = tool("copy", "Copy", self.edit_copy)
+        self.edit_paste_btn = tool("clipboard", "Paste", self.edit_paste)
+        self.edit_undo_btn = tool("undo", "Undo", self.edit_undo)
+        self.edit_redo_btn = tool("redo", "Redo", self.edit_redo)
+        self.edit_bar = bar
+        return bar
+
+    def _refresh_edit_bar(self):
+        bar = self._ensure_edit_bar()
+        bar.clear_widgets()
+        bar.add_widget(self.edit_back_btn)
+        bar.add_widget(Widget())
+        if self.editor.selection_text:        # nothing to cut or copy otherwise
+            bar.add_widget(self.edit_cut_btn)
+            bar.add_widget(self.edit_copy_btn)
+        for button in (self.edit_all_btn, self.edit_paste_btn,
+                       self.edit_undo_btn, self.edit_redo_btn):
+            bar.add_widget(button)
+        self.edit_undo_btn.disabled = not getattr(self.editor, "_undo", None)
+        self.edit_redo_btn.disabled = not getattr(self.editor, "_redo", None)
+
+    def show_edit_bar(self):
+        if not self.edit_bar_visible:
+            bar = self._ensure_edit_bar()
+            self.root_layout.remove_widget(self.app_bar)
+            self.root_layout.add_widget(bar, index=len(self.root_layout.children))
+            self.edit_bar_visible = True
+        self._refresh_edit_bar()
+
+    def hide_edit_bar(self):
+        self.edit_pinned = False
+        if not self.edit_bar_visible:
+            return
+        self.root_layout.remove_widget(self.edit_bar)
+        self.root_layout.add_widget(
+            self.app_bar, index=len(self.root_layout.children))
+        self.edit_bar_visible = False
+
+    def _queue_edit_sync(self, *args):
+        self._edit_sync_trigger()
+
+    def _sync_edit_bar(self, dt=None):
+        """Show the edit bar while text is selected; hide it afterwards.
+
+        Runs on the next frame, so a selection that Elyx makes and removes
+        within one edit (replace, autocomplete) never flashes the bar.
+        """
+        if self.editor.selection_text:
+            self.show_edit_bar()
+        elif self.edit_pinned:
+            if self.edit_bar_visible:
+                self._refresh_edit_bar()
+        else:
+            self.hide_edit_bar()
+
+    def enter_edit_mode(self):
+        self.edit_pinned = True
+        self.selection_handles.show_cursor()
+        self.show_edit_bar()
+
+    def exit_edit_mode(self):
+        self.edit_pinned = False
+        self.editor.cancel_selection()
+        self.selection_handles.hide_cursor()
+        self.hide_edit_bar()
+
+    def toggle_edit_pin(self):
+        """Tapping the cursor drop opens (or closes) the edit tools."""
+        if (self.edit_bar_visible and self.edit_pinned
+                and not self.editor.selection_text):
+            self.exit_edit_mode()
+        else:
+            self.edit_pinned = True
+            self.show_edit_bar()
+
+    def on_editor_tap(self):
+        """A quick tap in the text: new cursor, selection and edit mode end."""
+        self.edit_pinned = False
+        self.editor.cancel_selection()
+        self.selection_handles.show_cursor()
+        self._queue_edit_sync()
+
+    def on_editor_long_press_blank(self):
+        """Long press where there is no word to select: offer edit tools."""
+        self.enter_edit_mode()
+
+    def edit_select_all(self):
+        self.editor.select_all()
+        self._queue_edit_sync()
+
+    def edit_cut(self):
+        self.cut_selection()
+        self.exit_edit_mode()
+
+    def edit_copy(self):
+        self.copy_selection()
+        self.flash("Copied")
+        self.exit_edit_mode()
+
+    def edit_paste(self):
+        self.paste_clipboard()
+        self.exit_edit_mode()
+
+    def edit_undo(self):
+        try:
+            self.editor.do_undo()
+        except Exception:
+            pass
+        self._queue_edit_sync()
+
+    def edit_redo(self):
+        try:
+            self.editor.do_redo()
+        except Exception:
+            pass
+        self._queue_edit_sync()
+
+    def show_edit_menu(self, instance=None):
+        """File > Edit actions: switch the top bar to the edit tools."""
+        self.enter_edit_mode()
+
+    def _attach_handles(self, dt=None):
+        # Added to the window after the app's own root so it draws on top of it.
+        if self.selection_handles.parent is None:
+            Window.add_widget(self.selection_handles)
 
     # ------------------------------------------------------------------
     # Search: find, replace, go to line
