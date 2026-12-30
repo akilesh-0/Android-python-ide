@@ -45,6 +45,14 @@ jobs:
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.0.0"
 
+      - name: Link sdkmanager where Buildozer looks for it
+        run: |
+          CMDLINE=$(ls -d "$ANDROID_SDK_ROOT"/cmdline-tools/* | sort -V | tail -n 1)
+          echo "Using command-line tools: $CMDLINE"
+          rm -rf "$ANDROID_SDK_ROOT/tools"
+          ln -s "$CMDLINE" "$ANDROID_SDK_ROOT/tools"
+          "$ANDROID_SDK_ROOT/tools/bin/sdkmanager" --sdk_root="$ANDROID_SDK_ROOT" --version
+
       - name: Verify AIDL in Buildozer SDK directory
         run: |
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
