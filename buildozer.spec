@@ -26,13 +26,13 @@ fullscreen = 0
 
 # Python-for-Android configuration
 p4a.fork = kivy
-p4a.branch = develop
+p4a.branch = master
 p4a.bootstrap = sdl2
 
 # Android SDK and NDK
 android.api = 36
 android.minapi = 24
-android.ndk = 29
+android.ndk = 28c
 android.ndk_api = 24
 android.archs = armeabi-v7a
 
