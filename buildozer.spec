@@ -45,6 +45,7 @@ android.archs = armeabi-v7a
 android.permissions = INTERNET,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,MANAGE_EXTERNAL_STORAGE
 
 # Build configuration
+android.skip_update = True
 android.accept_sdk_license = True
 android.allow_backup = True
 android.debug_artifact = apk
