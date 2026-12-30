@@ -1,7 +1,7 @@
 
 [app]
 
-title = Android Python IDE
+title = Elyx
 package.name = androidpythonide
 package.domain = org.akilesh
 
@@ -10,7 +10,8 @@ source.include_exts = py,png,jpg,jpeg,kv,atlas,json,txt,ttf,otf,html,css,js,md
 source.exclude_dirs = .git,.github,.buildozer,bin,venv,.venv,__pycache__
 
 version = 0.1.0
-
+icon.filename = %(source.dir)s/elyx_android_brand_assets/elyx_icon.png
+presplash.filename = %(source.dir)s/elyx_android_brand_assets/elyx_splash.png
 # App icon. Remove the leading # and set it to your icon file (a PNG in the
 # project folder, next to main.py). Leave it commented out and the app gets
 # the default Kivy icon.
