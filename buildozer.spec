@@ -1,8 +1,8 @@
 
 [app]
 
-title = Elyx IDE
-package.name = androidpythonide 
+title = Android Python IDE
+package.name = androidpythonide
 package.domain = org.akilesh
 
 source.dir = .
@@ -11,12 +11,10 @@ source.exclude_dirs = .git,.github,.buildozer,bin,venv,.venv,__pycache__
 
 version = 0.1.0
 
-# App icon and splash screen (files in the elyx_android_brand_assets folder).
-# The splash colour fills the screen around the splash image; set it to match
-# the splash image's background if you see a visible edge.
-icon.filename = %(source.dir)s/elyx_android_brand_assets/elyx_icon.png
-presplash.filename = %(source.dir)s/elyx_android_brand_assets/elyx_splash.png
-android.presplash_color = #282a36
+# App icon. Remove the leading # and set it to your icon file (a PNG in the
+# project folder, next to main.py). Leave it commented out and the app gets
+# the default Kivy icon.
+#icon.filename = %(source.dir)s/icon.png
 
 # Core Kivy app dependencies.
 # pyjnius and android are used for the storage permission screens.
@@ -45,8 +43,8 @@ android.archs = armeabi-v7a
 android.permissions = INTERNET,READ_EXTERNAL_STORAGE,WRITE_EXTERNAL_STORAGE,MANAGE_EXTERNAL_STORAGE
 
 # Build configuration
-android.skip_update = True
 android.accept_sdk_license = True
+android.skip_update = True
 android.allow_backup = True
 android.debug_artifact = apk
 android.release_artifact = apk
