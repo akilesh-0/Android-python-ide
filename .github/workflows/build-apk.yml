@@ -18,8 +18,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
+    # Put the Android SDK exactly where Buildozer expects its default SDK.
+    # This prevents setup-android and Buildozer from using separate SDK folders.
     env:
       PYTHONFORANDROID_PREREQUISITES_INSTALL_INTERACTIVE: "0"
+      ANDROID_SDK_ROOT: /home/runner/.buildozer/android/platform/android-sdk
+      ANDROID_HOME: /home/runner/.buildozer/android/platform/android-sdk
 
     steps:
       - name: Checkout source code
@@ -36,11 +40,17 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK in Buildozer's SDK directory
         uses: android-actions/setup-android@v4
         with:
-          accept-android-sdk-licenses: true
           packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Verify AIDL in Buildozer SDK directory
+        run: |
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "Checking: $ANDROID_SDK_ROOT/build-tools/36.0.0/aidl"
+          test -x "$ANDROID_SDK_ROOT/build-tools/36.0.0/aidl"
+          ls -l "$ANDROID_SDK_ROOT/build-tools/36.0.0/aidl"
 
       - name: Install Linux dependencies
         run: |
@@ -59,12 +69,6 @@ jobs:
             "Cython==0.29.34" \
             buildozer
 
-      - name: Verify Android SDK
-        run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          ls -la "$ANDROID_HOME/build-tools/36.0.0"
-          test -x "$ANDROID_HOME/build-tools/36.0.0/aidl"
-
       - name: Build debug APK
         run: |
           set -o pipefail
@@ -76,7 +80,7 @@ jobs:
           if [ -f buildozer.log ]; then
             echo "=== Matching errors ==="
             grep -nEi \
-              "ERROR:|error:|Traceback|FAILED:|No space left|Aidl" \
+              "ERROR:|error:|Traceback|not a supported wheel|FAILED:|No space left|Aidl" \
               buildozer.log | tail -40 || true
             echo "=== Last 60 log lines ==="
             tail -60 buildozer.log
@@ -85,7 +89,7 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: android-python-ide-debug-apk
+          name: elyx-debug-apk
           path: bin/*.apk
           if-no-files-found: error
           retention-days: 7
