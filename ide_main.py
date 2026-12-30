@@ -18,6 +18,7 @@ import time
 import traceback
 import io
 import tokenize
+import weakref
 from functools import partial
 
 from kivy.app import App
@@ -43,6 +44,8 @@ from kivy.utils import escape_markup, get_color_from_hex, platform
 from pygments.lexers import PythonLexer
 from pygments.styles import get_style_by_name
 
+from themes import DEFAULT_THEME, THEMES, get_theme
+
 # ----------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------
@@ -67,21 +70,61 @@ def _c(hex_color):
     return get_color_from_hex(hex_color)
 
 
-C_BG = _c("#282a36")        # editor background
-C_BAR = _c("#21222c")       # app bar, toolbars
-C_PANEL = _c("#1b1c25")     # console background
-C_GUTTER = _c("#242530")    # line-number gutter
-C_BORDER = _c("#3a3d4d")
-C_TEXT = _c("#f8f8f2")
-C_MUTED = _c("#6c7293")
-C_ACCENT = _c("#bd93f9")
-C_OUTPUT = _c("#e6e6e6")
-C_BTN = _c("#343746")
-C_RUN = _c("#2e8b57")
-C_STOP = _c("#c0392b")
-C_PRIMARY = _c("#0e639c")
-C_STATUS = _c("#0e639c")
+# Palette values are supplied by themes.py. The globals are retained because
+# the existing widgets and custom canvas renderers use these shared colour names.
+_ACTIVE_THEME_NAME = DEFAULT_THEME
+_ACTIVE_THEME = get_theme(DEFAULT_THEME)
+_ACTIVE_PAINT_WIDGETS = []
+
+
+def _theme_color(role):
+    return _c(_ACTIVE_THEME["colors"][role])
+
+
+C_BG = _theme_color("bg")
+C_BAR = _theme_color("bar")
+C_PANEL = _theme_color("panel")
+C_GUTTER = _theme_color("gutter")
+C_BORDER = _theme_color("border")
+C_TEXT = _theme_color("text")
+C_MUTED = _theme_color("muted")
+C_ACCENT = _theme_color("accent")
+C_OUTPUT = _theme_color("output")
+C_BTN = _theme_color("button")
+C_RUN = _theme_color("run")
+C_STOP = _theme_color("stop")
+C_PRIMARY = _theme_color("primary")
+C_STATUS = _theme_color("status")
 DIRTY_DOT = "[color=ffb86c]\u2022[/color] "
+
+_THEME_ROLE_CONSTANTS = {
+    "bg": "C_BG", "bar": "C_BAR", "panel": "C_PANEL",
+    "gutter": "C_GUTTER", "border": "C_BORDER", "text": "C_TEXT",
+    "muted": "C_MUTED", "accent": "C_ACCENT", "output": "C_OUTPUT",
+    "button": "C_BTN", "run": "C_RUN", "stop": "C_STOP",
+    "primary": "C_PRIMARY", "status": "C_STATUS",
+}
+
+
+def _color_role(color):
+    """Identify a shared palette colour so existing widgets can be rethemed."""
+    try:
+        value = tuple(round(float(part), 5) for part in color)
+    except (TypeError, ValueError):
+        return None
+    for role, constant in _THEME_ROLE_CONSTANTS.items():
+        current = globals().get(constant)
+        if current is not None and value == tuple(
+                round(float(part), 5) for part in current):
+            return role
+    return None
+
+
+def _register_theme_widget(widget):
+    try:
+        _ACTIVE_PAINT_WIDGETS.append(weakref.ref(widget))
+    except TypeError:
+        pass
 
 
 def pick_style():
@@ -438,10 +481,14 @@ def is_path_inside(root, path, allow_root=True):
 # Reusable widgets
 # ----------------------------------------------------------------------
 def paint(widget, color):
-    """Give a widget a solid background colour."""
+    """Give a widget a theme-aware solid background colour."""
+    role = _color_role(color)
     with widget.canvas.before:
-        Color(*color)
+        color_instruction = Color(*color)
         rect = Rectangle(pos=widget.pos, size=widget.size)
+    widget._elyx_bg_role = role
+    widget._elyx_bg_instruction = color_instruction
+    _register_theme_widget(widget)
     widget.bind(
         pos=lambda w, v: setattr(rect, "pos", v),
         size=lambda w, v: setattr(rect, "size", v),
@@ -466,6 +513,8 @@ def make_label(text="", size=12, color=C_TEXT, halign="left", valign="middle",
         markup=markup,
         **kwargs,
     )
+    label._elyx_fg_role = _color_role(color)
+    _register_theme_widget(label)
     label.bind(size=lambda widget, value: setattr(widget, "text_size", value))
     return label
 
@@ -482,6 +531,9 @@ class FlatButton(Button):
         super().__init__(**kwargs)
         self.bg = bg
         self.color = fg
+        self._elyx_bg_role = _color_role(bg)
+        self._elyx_fg_role = _color_role(fg)
+        _register_theme_widget(self)
         self.disabled_color = (fg[0], fg[1], fg[2], 0.4)
         self.bind(state=self._refresh, disabled=self._refresh)
         self._refresh()
@@ -714,6 +766,13 @@ class IconButton(FlatButton):
                     y = cy + sy * size * 0.72
                     stroke([x, y - sy * size * 0.28,
                             x, y, x - sx * size * 0.28, y])
+            elif icon == "palette":
+                Line(circle=(cx, cy, size * 0.82), width=weight * 1.1)
+                for ox, oy in ((-0.32, 0.28), (0.20, 0.38), (0.47, -0.08),
+                               (0.02, -0.43)):
+                    Ellipse(pos=(cx + ox * size - size * 0.12,
+                                 cy + oy * size - size * 0.12),
+                            size=(size * 0.24, size * 0.24))
             elif icon == "text":
                 stroke([cx - size * 0.68, top,
                         cx + size * 0.68, top])
@@ -1067,6 +1126,8 @@ class SmartCodeInput(CodeInput):
         """
         if platform != "android" or not self.focus or self._keyboard_retry_pending:
             return
+        if self.selection_text:
+            return   # toggling focus would clear the selection being edited
         try:
             keyboard = self.keyboard
         except Exception:
@@ -1188,20 +1249,39 @@ class SmartCodeInput(CodeInput):
         return True
 
     def _hold_touch(self, touch, dt):
-        # A stationary long press selects the word nearest the finger. Forward
-        # the original touch to Kivy first so Android selection handles remain
-        # available, then explicitly place the cursor at the touch location.
-        if touch.ud.get("ide_mode") == "pending":
-            touch.ud["ide_mode"] = "forwarded"
-            touch.ud["ide_hold_pos"] = tuple(touch.pos)
-            CodeInput.on_touch_down(self, touch)
-            Clock.schedule_once(
-                partial(self._finish_long_press, touch.ud["ide_hold_pos"]), 0.05)
+        # A stationary long press selects the word under the finger.
+        #
+        # Elyx handles this whole gesture itself. Handing the held touch to
+        # Kivy made it start its own selection and focus handling, and its
+        # touch-up then wiped the word we had just selected, so the selection
+        # and edit bar vanished the moment the finger lifted.
+        if touch.ud.get("ide_mode") != "pending":
+            return
+        touch.ud["ide_mode"] = "longpress"
+        touch.ud["ide_hold_pos"] = tuple(touch.pos)
+        touch.ud["ide_long_done"] = False
+        self.focus = True   # first: Kivy clears the selection when focus changes
+        touch.ud["ide_finish"] = Clock.schedule_once(
+            partial(self._finish_long_press, touch), 0.08)
 
-    def _finish_long_press(self, pos, dt):
-        selected = self.select_word_at_touch(*pos)
-        if not selected and self.long_press_listener is not None:
+    def _finish_long_press(self, touch, dt=0):
+        if touch.ud.get("ide_long_done"):
+            return
+        touch.ud["ide_long_done"] = True
+        if self.select_word_at_touch(*touch.ud["ide_hold_pos"]):
+            touch.ud["ide_anchor"] = self._selection_span()
+        elif self.long_press_listener is not None:
             self.long_press_listener()   # nothing to select: offer edit tools
+
+    def _selection_span(self):
+        """(start, end) of the current selection, or None."""
+        if not self.selection_text:
+            return None
+        try:
+            first, last = self.selection_from, self.selection_to
+        except Exception:
+            first, last = self._selection_from, self._selection_to
+        return (min(first, last), max(first, last))
 
     def _cursor_index_at_touch(self, x, y):
         """Translate a screen touch into a safe index in the editor text."""
@@ -1275,8 +1355,15 @@ class SmartCodeInput(CodeInput):
         if mode is None or touch.grab_current is not self:
             return super().on_touch_move(touch)
 
-        if mode == "forwarded":
-            return super().on_touch_move(touch)
+        if mode == "longpress":
+            anchor = touch.ud.get("ide_anchor")
+            if anchor is None:
+                return True
+            index = self._cursor_index_at_touch(touch.x, touch.y)
+            first, last = min(anchor[0], index), max(anchor[1], index)
+            self.select_text(first, last)
+            self.cursor = self.get_cursor_from_index(index)
+            return True
 
         sx, sy = touch.ud["ide_start"]
         if mode == "pending":
@@ -1318,14 +1405,23 @@ class SmartCodeInput(CodeInput):
             # keyboard. Verify acquisition after Kivy has processed the tap;
             # this also recovers when Android left focus set but no keyboard.
             CodeInput.on_touch_down(self, touch)
+            span = self._selection_span()   # a double / triple tap selects here
             CodeInput.on_touch_up(self, touch)
+            multi = bool(getattr(touch, "is_double_tap", False)
+                         or getattr(touch, "is_triple_tap", False))
+            if multi and span and not self.selection_text:
+                self.select_text(*span)     # keep what Kivy just selected
+            elif not multi:
+                self.cancel_selection()
             self.focus = True
             Clock.schedule_once(self.ensure_soft_keyboard, 0.12)
             if self.tap_listener is not None:
-                self.tap_listener()
-        elif mode == "forwarded":
-            CodeInput.on_touch_up(self, touch)
-            self.focus = True
+                self.tap_listener(multi)
+        elif mode == "longpress":
+            pending = touch.ud.get("ide_finish")
+            if pending is not None:
+                pending.cancel()
+            self._finish_long_press(touch)   # lifted early: select right away
             Clock.schedule_once(self.ensure_soft_keyboard, 0.12)
         elif mode == "scroll":
             self._start_fling()
@@ -2093,6 +2189,191 @@ SAMPLE_CODE = (
     'print("Your Python IDE is working!")\n'
 )
 
+# Built-in learning examples. They open in their own editor tabs and are never
+# written to disk unless the user chooses Save / Save as.
+EXAMPLE_PROGRAMS = [
+    ("Python & classic algorithms", [
+        ("Factorial - Recursion", "factorial_recursion.py", '''# Factorial using recursion
+# Example: 5! = 5 * 4 * 3 * 2 * 1 = 120
+
+def factorial(n):
+    if n < 0:
+        raise ValueError("Factorial is not defined for negative numbers")
+    if n <= 1:
+        return 1
+    return n * factorial(n - 1)
+
+number = 5
+print(f"{number}! = {factorial(number)}")
+'''),
+        ("Fibonacci Sequence", "fibonacci_sequence.py", '''# Generate the first 10 numbers in the Fibonacci sequence
+# Each number is the sum of the two numbers before it.
+
+a, b = 0, 1
+sequence = []
+
+for _ in range(10):
+    sequence.append(a)
+    a, b = b, a + b
+
+print("Fibonacci:", sequence)
+'''),
+        ("Prime Number Checker", "prime_checker.py", '''# Check whether a number is prime
+
+def is_prime(number):
+    if number < 2:
+        return False
+
+    for divisor in range(2, int(number ** 0.5) + 1):
+        if number % divisor == 0:
+            return False
+    return True
+
+number = 29
+print(number, "is prime:", is_prime(number))
+'''),
+        ("Bubble Sort", "bubble_sort.py", '''# Bubble sort: repeatedly swap neighbouring values in the wrong order
+
+numbers = [8, 3, 5, 1, 9, 2]
+print("Before:", numbers)
+
+for end in range(len(numbers) - 1, 0, -1):
+    swapped = False
+    for index in range(end):
+        if numbers[index] > numbers[index + 1]:
+            numbers[index], numbers[index + 1] = numbers[index + 1], numbers[index]
+            swapped = True
+    if not swapped:
+        break
+
+print("After: ", numbers)
+'''),
+        ("Binary Search", "binary_search.py", '''# Binary search works on an already sorted list
+
+def binary_search(values, target):
+    left = 0
+    right = len(values) - 1
+
+    while left <= right:
+        middle = (left + right) // 2
+        if values[middle] == target:
+            return middle
+        if values[middle] < target:
+            left = middle + 1
+        else:
+            right = middle - 1
+    return -1
+
+numbers = [2, 5, 8, 12, 16, 23, 38, 56]
+target = 23
+index = binary_search(numbers, target)
+print("Found at index:", index)
+'''),
+        ("Stack - LIFO", "stack_lifo.py", '''# A stack follows LIFO: Last In, First Out
+
+stack = []
+
+# Push items
+stack.append("Book A")
+stack.append("Book B")
+stack.append("Book C")
+print("Stack:", stack)
+
+# Pop removes the most recently added item
+while stack:
+    print("Popped:", stack.pop())
+'''),
+    ]),
+    ("Turtle graphics", [
+        ("Colorful Spiral", "turtle_spiral.py", '''# Draw a colorful spiral with the Elyx turtle engine
+import turtle
+
+pen = turtle.Turtle()
+pen.speed(0)
+colors = ["red", "orange", "yellow", "green", "blue", "purple"]
+
+for step in range(90):
+    pen.pencolor(colors[step % len(colors)])
+    pen.forward(step * 2)
+    pen.right(91)
+
+turtle.done()
+'''),
+        ("Five-Pointed Star", "turtle_star.py", '''# Draw a five-pointed star
+import turtle
+
+pen = turtle.Turtle()
+pen.pensize(4)
+pen.pencolor("purple")
+pen.speed(3)
+
+for _ in range(5):
+    pen.forward(160)
+    pen.right(144)
+
+turtle.done()
+'''),
+    ]),
+    ("Pygame projects", [
+        ("Bouncing Ball", "pygame_bouncing_ball.py", '''# A simple animated bouncing ball
+import pygame
+
+pygame.init()
+WIDTH, HEIGHT = 480, 720
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Elyx - Bouncing Ball")
+clock = pygame.time.Clock()
+
+x, y = WIDTH // 2, HEIGHT // 2
+vx, vy = 4, 3
+radius = 24
+running = True
+
+while running:
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+    x += vx
+    y += vy
+    if x - radius <= 0 or x + radius >= WIDTH:
+        vx = -vx
+    if y - radius <= 0 or y + radius >= HEIGHT:
+        vy = -vy
+
+    screen.fill((18, 18, 28))
+    pygame.draw.circle(screen, (170, 100, 255), (x, y), radius)
+    pygame.display.flip()
+    clock.tick(60)
+
+pygame.quit()
+'''),
+        ("Pygame Drawing Basics", "pygame_shapes.py", '''# Draw basic shapes in a Pygame window
+import pygame
+
+pygame.init()
+screen = pygame.display.set_mode((480, 720))
+pygame.display.set_caption("Elyx - Pygame Shapes")
+clock = pygame.time.Clock()
+running = True
+
+while running:
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+    screen.fill((18, 18, 28))
+    pygame.draw.rect(screen, (80, 190, 255), (70, 100, 130, 90))
+    pygame.draw.circle(screen, (190, 110, 255), (320, 250), 55)
+    pygame.draw.line(screen, (255, 190, 90), (60, 400), (420, 560), 8)
+    pygame.display.flip()
+    clock.tick(30)
+
+pygame.quit()
+'''),
+    ]),
+]
+
 SYMBOLS = ["TAB", "PASTE", "(", ")", "[", "]", "{", "}", ":", '"', "'", "=", "#",
            "_", ".", ",", "+", "-", "*", "/", "<", ">"]
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
@@ -2110,6 +2391,8 @@ class PythonIDE(App):
     # ------------------------------------------------------------------
     def build(self):
         self.title = "Python IDE"
+        self.theme_name = self.load_theme_preference()
+        self.apply_theme(self.theme_name, persist=False, initial=True)
         Window.clearcolor = C_BG
         Window.softinput_mode = ""  # use stable, measured manual IME insets
 
@@ -2180,6 +2463,9 @@ class PythonIDE(App):
 
         root = BoxLayout(orientation="vertical")
         self.root_layout = root
+        self.editor_root = root
+        self.terminal_screen = None
+        self._terminal_visible = False
         paint(root, C_BG)
 
         self.app_bar = self.build_app_bar()
@@ -2229,12 +2515,12 @@ class PythonIDE(App):
                         padding=[dp(8), dp(3), dp(8), dp(3)], spacing=dp(5))
         paint(bar, C_BAR)
 
-        # Reserved hamburger placeholder for a future navigation menu.
-        # It intentionally has no callback or menu actions yet.
+        # Top-left menu groups the built-in examples and editor themes.
         self.menu_button = IconButton(
-            "menu", label="Menu", bg=C_BTN, size_hint_x=None,
+            "menu", label="Main menu", bg=C_BTN, size_hint_x=None,
             width=dp(40),
         )
+        self.menu_button.bind(on_release=self.show_main_menu)
         bar.add_widget(self.menu_button)
 
         self.tab_label = make_label(size=13, markup=True, bold=True)
@@ -2350,10 +2636,10 @@ class PythonIDE(App):
             background_normal="",
             background_active="",
             cursor_color=C_ACCENT,
-            selection_color=(0.74, 0.58, 0.98, 0.35),
+            selection_color=_c(_ACTIVE_THEME["colors"]["selection"]),
             padding=[dp(10), dp(10), dp(12), dp(10)],
             lexer=PythonLexer(),
-            style_name=pick_style(),
+            style_name=_ACTIVE_THEME.get("pygments", pick_style()),
             tab_width=4,
             **extra,
         )
@@ -2429,6 +2715,8 @@ class PythonIDE(App):
             color=C_OUTPUT,
             padding=(dp(12), dp(10)),
         )
+        self.output_label._elyx_fg_role = "output"
+        _register_theme_widget(self.output_label)
         self.output_label.bind(width=self.update_output_width,
                                texture_size=self.update_output_height)
         self.scroll.add_widget(self.output_label)
@@ -2484,6 +2772,10 @@ class PythonIDE(App):
         field.foreground_color = C_TEXT
         field.hint_text_color = C_MUTED
         field.cursor_color = C_ACCENT
+        field._elyx_bg_role = "bg"
+        field._elyx_fg_role = "text"
+        field._elyx_hint_role = "muted"
+        _register_theme_widget(field)
         field.padding = [dp(10), dp(12), dp(10), dp(8)]
 
     # ------------------------------------------------------------------
@@ -2498,6 +2790,12 @@ class PythonIDE(App):
         Clock.schedule_once(self.recheck_storage_access, 0.5)
 
     def on_stop(self):
+        terminal = getattr(self, "terminal_screen", None)
+        if terminal is not None:
+            try:
+                terminal.on_leave()
+            except Exception:
+                pass
         self.close_game_screen()
         self.save_session()
         self.stop_capture()
@@ -2509,6 +2807,9 @@ class PythonIDE(App):
                     modifier=None):
         if key != 27:  # Android back button / Esc
             return False
+        if getattr(self, "_terminal_visible", False):
+            self.close_terminal()
+            return True
         overlay = getattr(self, "turtle_overlay", None)
         if overlay is not None and overlay.parent is not None:
             self.close_turtle()
@@ -2811,6 +3112,71 @@ class PythonIDE(App):
         self.activate_document(document)
         self.editor.focus = True
         self.flash("New file")
+
+    def open_example(self, name, code):
+        """Open a bundled example in an editable, unsaved editor tab."""
+        for document in self.open_documents:
+            if (not document.get("path")
+                    and document.get("name") == name
+                    and document.get("text") == code):
+                self.activate_document(document)
+                self.flash("Example opened: %s" % name)
+                return
+
+        document = self._new_document(text=code, dirty=False, name=name)
+        self.open_documents.append(document)
+        self.activate_document(document)
+        self.save_session()
+        self.flash("Example opened: %s" % name)
+
+    def close_file(self):
+        """Close only the active tab, protecting unsaved edits."""
+        document = self.active_document
+        if document is None:
+            return
+        self._capture_active_document()
+        name = document.get("name") or self.current_name()
+
+        def remove_document():
+            if not any(item is document for item in self.open_documents):
+                return
+            try:
+                old_index = self.open_documents.index(document)
+            except ValueError:
+                return
+
+            self.open_documents.remove(document)
+            self.active_document = None
+            self.current_path = None
+            self.dirty = False
+
+            if self.open_documents:
+                # Select the tab now occupying the closed tab's position;
+                # if the last tab was closed, this selects the one to its left.
+                next_index = min(old_index, len(self.open_documents) - 1)
+                self.activate_document(self.open_documents[next_index])
+            else:
+                blank = self._new_document(text="", dirty=False)
+                self.open_documents.append(blank)
+                self.active_document = blank
+                self.set_editor_text("")
+                self.update_tab()
+                self.save_session()
+            self.flash("Closed %s" % name)
+
+        if document.get("dirty") or self.dirty:
+            self.show_dialog(
+                "Unsaved changes",
+                "Save changes to %s before closing this tab?" % name,
+                [
+                    ("Cancel", None, "neutral"),
+                    ("Discard", remove_document, "danger"),
+                    ("Save", lambda: self.save_file(then=remove_document), "primary"),
+                ],
+                height=dp(220),
+            )
+        else:
+            remove_document()
 
     def open_file(self, path):
         path = os.path.abspath(path)
@@ -3378,13 +3744,311 @@ class PythonIDE(App):
             lambda dt: setattr(field, "focus", True), 0.1))
         popup.open()
 
+    def load_theme_preference(self):
+        """Load the last selected editor theme, falling back to Elyx Dark."""
+        try:
+            path = os.path.join(self.user_data_dir, "theme.json")
+            with open(path, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+            name = saved.get("theme") if isinstance(saved, dict) else None
+            return name if name in THEMES else DEFAULT_THEME
+        except (OSError, ValueError, TypeError):
+            return DEFAULT_THEME
+
+    def save_theme_preference(self):
+        """Persist the selected theme independently of editor session data."""
+        try:
+            path = os.path.join(self.user_data_dir, "theme.json")
+            temp_path = path + ".tmp"
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                json.dump({"theme": self.theme_name}, handle)
+            os.replace(temp_path, path)
+        except OSError:
+            pass
+
+    def apply_theme(self, name, persist=True, initial=False):
+        """Apply one built-in palette to existing and newly created widgets."""
+        global _ACTIVE_THEME_NAME, _ACTIVE_THEME
+        global C_BG, C_BAR, C_PANEL, C_GUTTER, C_BORDER, C_TEXT, C_MUTED
+        global C_ACCENT, C_OUTPUT, C_BTN, C_RUN, C_STOP, C_PRIMARY, C_STATUS
+
+        if name not in THEMES:
+            name = DEFAULT_THEME
+        _ACTIVE_THEME_NAME = name
+        _ACTIVE_THEME = get_theme(name)
+        self.theme_name = name
+        palette = _ACTIVE_THEME["colors"]
+        SearchHighlighter.MATCH_COLOR = _c(palette["search"])
+        SearchHighlighter.CURRENT_COLOR = _c(palette["search_current"])
+
+        # Replace the shared colour constants used by the existing drawing code.
+        for role, constant in _THEME_ROLE_CONSTANTS.items():
+            globals()[constant] = _c(palette[role])
+        Window.clearcolor = C_BG
+
+        # Recolour every live widget that was created from a shared palette role.
+        live_refs = []
+        for reference in _ACTIVE_PAINT_WIDGETS:
+            widget = reference()
+            if widget is None:
+                continue
+            live_refs.append(reference)
+            bg_role = getattr(widget, "_elyx_bg_role", None)
+            if bg_role in palette:
+                instruction = getattr(widget, "_elyx_bg_instruction", None)
+                if instruction is not None:
+                    instruction.rgba = _c(palette[bg_role])
+                if hasattr(widget, "bg"):
+                    widget.bg = _c(palette[bg_role])
+                    refresh = getattr(widget, "_refresh", None)
+                    if callable(refresh):
+                        refresh()
+            fg_role = getattr(widget, "_elyx_fg_role", None)
+            if fg_role in palette and hasattr(widget, "color"):
+                widget.color = _c(palette[fg_role])
+                if hasattr(widget, "disabled_color"):
+                    widget.disabled_color = tuple(widget.color[:3]) + (0.4,)
+            hint_role = getattr(widget, "_elyx_hint_role", None)
+            if hint_role in palette and hasattr(widget, "hint_text_color"):
+                widget.hint_text_color = _c(palette[hint_role])
+            if isinstance(widget, IconButton):
+                try:
+                    widget._draw_icon()
+                except Exception:
+                    pass
+        _ACTIVE_PAINT_WIDGETS[:] = live_refs
+
+        # The editor has its own syntax style and selection/caret colours.
+        editor = getattr(self, "editor", None)
+        if editor is not None:
+            editor.foreground_color = C_TEXT
+            editor.cursor_color = C_ACCENT
+            editor.selection_color = _c(palette["selection"])
+            try:
+                editor.style_name = _ACTIVE_THEME.get("pygments", "dracula")
+                editor._trigger_refresh_text()
+            except Exception:
+                try:
+                    editor._refresh_text()
+                except Exception:
+                    pass
+            try:
+                editor._redraw_text()
+            except Exception:
+                pass
+
+        # Update widgets that draw directly on canvas using the shared globals.
+        for name_attr in ("gutter", "indent_guides", "bracket_matcher",
+                          "search_highlighter", "selection_handles"):
+            visual = getattr(self, name_attr, None)
+            if visual is None:
+                continue
+            try:
+                if name_attr == "gutter":
+                    visual.redraw()
+                else:
+                    visual.schedule()
+            except Exception:
+                pass
+        handles = getattr(self, "selection_handles", None)
+        if handles is not None:
+            handles.loupe.color = C_TEXT
+        highlighter = getattr(self, "search_highlighter", None)
+        if highlighter is not None:
+            highlighter.MATCH_COLOR = _c(palette["search"])
+            highlighter.CURRENT_COLOR = _c(palette["search_current"])
+            highlighter.schedule()
+
+        # Popups are attached to the Window rather than the app root.
+        popup = getattr(self, "popup", None)
+        if popup is not None:
+            popup.background_color = C_PANEL
+            popup.separator_color = C_ACCENT
+            popup.title_color = C_TEXT
+
+        if hasattr(self, "file_button"):
+            self.update_tab()
+        if persist and not initial:
+            self.save_theme_preference()
+
+    def show_main_menu(self, instance=None):
+        """Main hamburger menu: examples, themes, and the terminal."""
+        self.editor.focus = False
+        content = BoxLayout(orientation="vertical", padding=dp(12),
+                            spacing=dp(8))
+        popup = self.open_popup(
+            "Elyx Menu", content, size_hint=(0.88, None), height=dp(250)
+        )
+        for label, icon, callback in (
+                ("Examples library", "file-code", self.show_examples_menu),
+                ("Editor themes", "palette", self.show_themes_menu),
+                ("Terminal", "terminal", self.open_terminal)):
+            button = IconButton(
+                icon, text=label, bg=C_BTN, size_hint_y=None, height=dp(50),
+                padding=[dp(42), 0],
+            )
+            button.bind(on_release=partial(
+                self._dialog_action, popup, callback))
+            content.add_widget(button)
+        close = IconButton(
+            "x", text="Close", bg=C_BAR, size_hint_y=None, height=dp(42))
+        close.bind(on_release=lambda *args: popup.dismiss())
+        content.add_widget(close)
+        popup.open()
+
+    def open_terminal(self, instance=None):
+        """Replace the editor surface with Elyx's full-screen terminal."""
+        if self._terminal_visible:
+            return
+        # A currently running editor program may continue in the background;
+        # Program Console can attach to its existing output and input queue.
+        try:
+            from terminal import TerminalScreen
+            self.editor.focus = False
+            handles = getattr(self, "selection_handles", None)
+            if handles is not None and handles.parent is Window:
+                Window.remove_widget(handles)
+            self.terminal_screen = TerminalScreen(self, self.close_terminal)
+            if self.editor_root.parent is not None:
+                Window.remove_widget(self.editor_root)
+            Window.add_widget(self.terminal_screen)
+            self._terminal_visible = True
+        except Exception as exc:
+            if self.editor_root.parent is None:
+                Window.add_widget(self.editor_root)
+            self.terminal_screen = None
+            self._terminal_visible = False
+            self.show_message(
+                "Terminal unavailable",
+                "%s: %s\nCheck that terminal.py is beside ide_main.py." %
+                (type(exc).__name__, exc),
+            )
+
+    def close_terminal(self, *_args):
+        """Return from the terminal to the existing editor without rebuilding it."""
+        screen = self.terminal_screen
+        if screen is None or not self._terminal_visible:
+            return
+        program_was_waiting = bool(
+            getattr(screen, "_program_input_waiting", False) and
+            self.worker is not None
+        )
+        try:
+            screen.on_leave()
+        except Exception:
+            pass
+        if screen.parent is not None:
+            Window.remove_widget(screen)
+        if self.editor_root.parent is None:
+            Window.add_widget(self.editor_root)
+        self.terminal_screen = None
+        self._terminal_visible = False
+        Clock.schedule_once(self._attach_handles, 0.05)
+        Clock.schedule_once(self.refresh_display, 0.1)
+        if program_was_waiting:
+            Clock.schedule_once(self.show_input_panel, 0.12)
+
+    def show_themes_menu(self, instance=None):
+        """Display the six built-in themes and apply a selection immediately."""
+        self.editor.focus = False
+        scroll = ScrollView(
+            do_scroll_x=False, do_scroll_y=True, bar_width=dp(3),
+            scroll_type=["bars", "content"],
+        )
+        items = BoxLayout(
+            orientation="vertical", size_hint_y=None,
+            padding=[dp(10), dp(8), dp(10), dp(8)], spacing=dp(7),
+        )
+        items.bind(minimum_height=items.setter("height"))
+        scroll.add_widget(items)
+        popup = self.open_popup(
+            "Editor Themes", scroll, size_hint=(0.92, None),
+            height=min(dp(570), Window.height * 0.82),
+        )
+        for theme_name, details in THEMES.items():
+            colors = details["colors"]
+            selected = theme_name == self.theme_name
+            marker = "  ✓" if selected else ""
+            button = FlatButton(
+                text=theme_name + marker + "\n" + details["description"],
+                bg=_c(colors["button"]), fg=_c(colors["text"]),
+                size_hint_y=None, height=dp(58), font_size=sp(12),
+                halign="left", valign="middle", padding=[dp(14), dp(7)],
+            )
+            button.bind(size=lambda widget, value: setattr(
+                widget, "text_size", (widget.width - dp(28), None)))
+            button.bind(on_release=partial(
+                self._choose_theme, popup, theme_name))
+            items.add_widget(button)
+
+        close = IconButton(
+            "x", text="Close", bg=C_BAR, size_hint_y=None, height=dp(42))
+        close.bind(on_release=lambda *args: popup.dismiss())
+        items.add_widget(close)
+        popup.open()
+
+    def _choose_theme(self, popup, name, instance=None):
+        popup.dismiss()
+        self.apply_theme(name, persist=True)
+        self.set_state("Theme: " + name)
+
+    def show_examples_menu(self, instance=None):
+        """Show built-in sample programs grouped by topic."""
+        self.editor.focus = False
+        scroll = ScrollView(
+            do_scroll_x=False, do_scroll_y=True, bar_width=dp(3),
+            scroll_type=["bars", "content"],
+        )
+        items_box = BoxLayout(
+            orientation="vertical", size_hint_y=None,
+            padding=[dp(10), dp(8), dp(10), dp(8)], spacing=dp(6),
+        )
+        items_box.bind(minimum_height=items_box.setter("height"))
+        scroll.add_widget(items_box)
+        popup_height = min(dp(610), Window.height * 0.84)
+        popup = self.open_popup(
+            "Examples", scroll, size_hint=(0.92, None), height=popup_height
+        )
+
+        section_icons = {
+            "Python & classic algorithms": "file-code",
+            "Turtle graphics": "pencil",
+            "Pygame projects": "play",
+        }
+        for section, examples in EXAMPLE_PROGRAMS:
+            heading = make_label(
+                section, size=12, color=C_ACCENT, bold=True,
+                size_hint_y=None, height=dp(28),
+            )
+            items_box.add_widget(heading)
+            for title, filename, code in examples:
+                button = IconButton(
+                    section_icons.get(section, "file-code"),
+                    text=title, bg=C_BTN, size_hint_y=None, height=dp(46),
+                    padding=[dp(42), 0], font_size=sp(12),
+                )
+                button.bind(on_release=partial(
+                    self._dialog_action, popup,
+                    partial(self.open_example, filename, code),
+                ))
+                items_box.add_widget(button)
+
+        close = IconButton(
+            "x", text="Close", bg=C_BAR, size_hint_y=None,
+            height=dp(42),
+        )
+        close.bind(on_release=lambda *args: popup.dismiss())
+        items_box.add_widget(close)
+        popup.open()
+
     def show_file_menu(self, instance=None):
         """File actions without shrinking the editor."""
         self.editor.focus = False
         content = BoxLayout(orientation="vertical", padding=dp(12),
                             spacing=dp(7))
         popup = self.open_popup(
-            "File", content, size_hint=(0.90, None), height=dp(600)
+            "File", content, size_hint=(0.90, None),
+            height=min(dp(650), Window.height * 0.86)
         )
         content.add_widget(make_label(
             text="Folder: %s" % friendly_path(self.workspace), size=11,
@@ -3395,6 +4059,7 @@ class PythonIDE(App):
             ("Project explorer", "folder-open", self.open_project_explorer),
             ("New file", "file-plus", self.new_file),
             ("Open file", "folder", self.show_open_dialog),
+            ("Close file", "x", self.close_file),
             ("Edit actions", "pencil", self.show_edit_menu),
             ("Save", "save", self.save_file),
             ("Save as", "file-plus", self.show_save_as),
@@ -3521,10 +4186,13 @@ class PythonIDE(App):
             self.edit_pinned = True
             self.show_edit_bar()
 
-    def on_editor_tap(self):
-        """A quick tap in the text: new cursor, selection and edit mode end."""
+    def on_editor_tap(self, multi=False):
+        """A tap in the text. A single tap moves the cursor and ends the
+        selection and edit mode; a double or triple tap just selected text."""
+        if multi:
+            self._queue_edit_sync()
+            return
         self.edit_pinned = False
-        self.editor.cancel_selection()
         self.selection_handles.show_cursor()
         self._queue_edit_sync()
 
@@ -4705,6 +5373,10 @@ class PythonIDE(App):
     def show_input_panel(self, dt):
         if self.worker is None:
             return
+        terminal = getattr(self, "terminal_screen", None)
+        if terminal is not None and self._terminal_visible:
+            terminal.set_program_input_waiting()
+            return
         self.set_console_visible(True)
         self.input_panel.height = dp(46)
         self.input_panel.opacity = 1
@@ -4714,12 +5386,19 @@ class PythonIDE(App):
         self.set_state("Waiting for input...")
 
     def hide_input_panel(self):
+        terminal = getattr(self, "terminal_screen", None)
+        if terminal is not None and self._terminal_visible:
+            terminal.hide_program_input()
         self.input_panel.height = 0
         self.input_panel.opacity = 0
         self.input_panel.disabled = True
         self.input_field.focus = False
 
     def submit_input(self, instance):
+        terminal = getattr(self, "terminal_screen", None)
+        if terminal is not None and self._terminal_visible and terminal._program_input_waiting:
+            terminal.submit_program_input(terminal.command_input.text)
+            return
         if self.worker is None:
             return
         answer = self.input_field.text
