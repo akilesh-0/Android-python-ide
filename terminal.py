@@ -193,6 +193,7 @@ class TerminalScreen(BoxLayout):
         self.command_input = TextInput(
             text="", hint_text="Enter a shell command",
             multiline=False, write_tab=False, font_size=sp(14),
+            text_validate_unfocus=False,  # keep the keyboard open
             foreground_color=self._color("text"),
             hint_text_color=self._color("muted"),
             cursor_color=self._color("accent"),
@@ -355,7 +356,9 @@ class TerminalScreen(BoxLayout):
             self.command_input.text = ""
             self.submit_python_line(value)
             return
-        if not value.strip():
+        # A blank line must get through to finish a Python block.
+        if not value.strip() and not (
+                self.mode == "Python" and self._python_pending):
             return
         self.command_input.text = ""
         if self.mode == "Shell":
