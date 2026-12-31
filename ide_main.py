@@ -550,6 +550,39 @@ class FlatButton(Button):
             self.background_color = self.bg
 
 
+# Icon sheet (icons.png beside this file): white icons, tinted to the theme.
+ICON_NAMES = (
+    "menu play stop folder folder-open folder-plus file file-plus file-code save pencil trash send x check arrow-right arrow-up arrow-down search arrow-left undo redo refresh terminal select-all palette text cut copy clipboard sync import plus"
+).split()
+ICON_ALIASES = {"rename": "pencil", "close": "x", "up": "arrow-up",
+                "down": "arrow-down", "back": "arrow-left"}
+_ICON_CACHE = {}
+
+
+def icon_texture(name):
+    """Return the image for an icon, or None to fall back to line drawing."""
+    name = ICON_ALIASES.get(name, name)
+    if "sheet" not in _ICON_CACHE:
+        try:
+            from kivy.core.image import Image as CoreImage
+            path = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "icons.png")
+            _ICON_CACHE["sheet"] = CoreImage(path).texture
+        except Exception:
+            _ICON_CACHE["sheet"] = None
+    sheet = _ICON_CACHE["sheet"]
+    if sheet is None or name not in ICON_NAMES:
+        return None
+    if name not in _ICON_CACHE:
+        cell = sheet.width // 8
+        index = ICON_NAMES.index(name)
+        # Kivy counts texture y from the bottom of the image.
+        _ICON_CACHE[name] = sheet.get_region(
+            index % 8 * cell, sheet.height - (index // 8 + 1) * cell,
+            cell, cell)
+    return _ICON_CACHE[name]
+
+
 class IconButton(FlatButton):
     """Flat button with a light-weight vector icon and optional clear label."""
 
@@ -585,6 +618,15 @@ class IconButton(FlatButton):
         # Keep vector strokes crisp but noticeably lighter on high-density
         # Android screens. Every icon branch below inherits this base width.
         weight = max(0.75, dp(1.0))
+
+        texture = icon_texture(self.icon)
+        if texture is not None:
+            side = int(round(size * 2.4))
+            with self.canvas.after:
+                Color(rgb[0], rgb[1], rgb[2], alpha)
+                Rectangle(texture=texture, size=(side, side),
+                          pos=(int(cx - side / 2), int(cy - side / 2)))
+            return
 
         def stroke(points, close=False, width=weight):
             Line(points=points, close=close, width=width)
@@ -2807,9 +2849,6 @@ class PythonIDE(App):
                     modifier=None):
         if key != 27:  # Android back button / Esc
             return False
-        if getattr(self, "_terminal_visible", False):
-            self.close_terminal()
-            return True
         overlay = getattr(self, "turtle_overlay", None)
         if overlay is not None and overlay.parent is not None:
             self.close_turtle()
@@ -2820,6 +2859,9 @@ class PythonIDE(App):
             return True
         if self.popup is not None:
             self.close_popup()
+            return True
+        if self._terminal_visible:
+            self.close_terminal()
             return True
         if self.edit_bar_visible:
             self.exit_edit_mode()
@@ -2885,7 +2927,9 @@ class PythonIDE(App):
         if not self._keyboard_visible and not (
                 getattr(self, "editor", None) is not None and self.editor.focus
                 or getattr(self, "input_field", None) is not None and self.input_field.focus
-                or self._search_focused()):
+                or self._search_focused()
+                or self.terminal_screen is not None
+                and self.terminal_screen.command_input.focus):
             self._full_height = max(self._full_height, Window.height)
 
         shrunk = max(0, int(self._full_height - Window.height))
@@ -2909,6 +2953,8 @@ class PythonIDE(App):
             self._keyboard_visible = visible
             self.kb_height = height if visible else 0
             self.root_layout.padding = [0, 0, 0, padding if visible else 0]
+            if self.terminal_screen is not None:
+                self.terminal_screen.padding = self.root_layout.padding
             self.refresh_console_visibility()
 
     def set_console_visible(self, visible):
@@ -3911,6 +3957,7 @@ class PythonIDE(App):
             self.terminal_screen = TerminalScreen(self, self.close_terminal)
             if self.editor_root.parent is not None:
                 Window.remove_widget(self.editor_root)
+            self.terminal_screen.padding = self.root_layout.padding
             Window.add_widget(self.terminal_screen)
             self._terminal_visible = True
         except Exception as exc:
