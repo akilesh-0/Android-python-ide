@@ -3607,6 +3607,7 @@ class PythonIDE(App):
             if self.workspace != self.default_workspace:
                 self.flash("Storage access is off - saving may fail.")
             return
+        folder_is_writable(self.shared_workspace)  # creates the Elyx folder
         if self.workspace == self.default_workspace:
             self.show_dialog(
                 "Use the Elyx folder?",
@@ -4106,6 +4107,8 @@ class PythonIDE(App):
             ("Project explorer", "folder-open", self.open_project_explorer),
             ("New file", "file-plus", self.new_file),
             ("Open file", "folder", self.show_open_dialog),
+            ("Open from storage", "folder-open", self.open_from_storage),
+            ("Import into folder", "import", self.import_from_storage),
             ("Close file", "x", self.close_file),
             ("Edit actions", "pencil", self.show_edit_menu),
             ("Save", "save", self.save_file),
@@ -4115,13 +4118,24 @@ class PythonIDE(App):
         if platform == "android" and not self.has_storage_access:
             actions.append(
                 ("Allow storage access", "check", self.request_storage_access))
+        elif platform == "android" and self.workspace != self.shared_workspace:
+            actions.append(
+                ("Use Elyx folder", "folder", self.adopt_shared_workspace))
+
+        # The list scrolls so that it fits on small screens.
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        rows = BoxLayout(orientation="vertical", size_hint_y=None,
+                         spacing=dp(7))
+        rows.bind(minimum_height=rows.setter("height"))
+        scroll.add_widget(rows)
+        content.add_widget(scroll)
         for label, icon, callback in actions:
             button = IconButton(
                 icon, text=label, bg=C_BTN, size_hint_y=None, height=dp(48),
                 padding=[dp(42), 0],
             )
             button.bind(on_release=partial(self._dialog_action, popup, callback))
-            content.add_widget(button)
+            rows.add_widget(button)
 
         close = IconButton(
             "x", label="Close", bg=C_BAR,
@@ -5279,6 +5293,10 @@ class PythonIDE(App):
             scroll.add_widget(box)
             content.add_widget(scroll)
 
+        browse = IconButton(
+            "folder-open", text="Open from storage", size_hint_y=None,
+            height=dp(46), padding=[dp(42), 0])
+        content.add_widget(browse)
         close = IconButton(
             "x", label="Close", size_hint_x=None, width=dp(44),
             size_hint_y=None, height=dp(44),
@@ -5286,7 +5304,102 @@ class PythonIDE(App):
         content.add_widget(close)
         popup = self.open_popup("Open file", content, size_hint=(0.94, 0.72))
         close.bind(on_release=lambda *a: popup.dismiss())
+        browse.bind(on_release=partial(
+            self._dialog_action, popup, self.open_from_storage))
         popup.open()
+
+    # ------------------------------------------------------------------
+    # Browse the phone: open a file in place, or copy it into the workspace
+    # ------------------------------------------------------------------
+    def open_from_storage(self):
+        self.show_storage_browser("open")
+
+    def import_from_storage(self):
+        self.show_storage_browser("import")
+
+    def show_storage_browser(self, mode, directory=None):
+        self.editor.focus = False
+        if platform == "android" and not self.has_storage_access:
+            self.show_dialog(
+                "Storage access needed",
+                "Allow access so Elyx can see the files on your phone.",
+                [("Not now", None, "neutral"),
+                 ("Allow", self.request_storage_access, "primary")])
+            return
+        root = os.path.realpath(shared_storage_root())
+        current = os.path.realpath(directory or root)
+        try:
+            entries = sorted(
+                (e for e in os.scandir(current) if not e.name.startswith(".")),
+                key=lambda e: (not e.is_dir(), e.name.lower()))
+        except OSError as exc:
+            self.show_message("Could not open folder", str(exc))
+            return
+
+        content = BoxLayout(orientation="vertical", padding=dp(10),
+                            spacing=dp(8))
+        content.add_widget(make_label(
+            friendly_path(current), size=11, color=C_MUTED,
+            size_hint_y=None, height=dp(30)))
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(4))
+        box = BoxLayout(orientation="vertical", size_hint_y=None,
+                        spacing=dp(4))
+        box.bind(minimum_height=box.setter("height"))
+        scroll.add_widget(box)
+        content.add_widget(scroll)
+        close = IconButton("x", label="Close", size_hint_x=None, width=dp(44),
+                           size_hint_y=None, height=dp(44))
+        content.add_widget(close)
+        title = "Open from storage" if mode == "open" else "Import into folder"
+        popup = self.open_popup(title, content, size_hint=(0.94, 0.8))
+        close.bind(on_release=lambda *a: popup.dismiss())
+
+        def add_row(icon, text, path, is_dir):
+            row = IconButton(icon, text=text, size_hint_y=None, height=dp(48),
+                             padding=[dp(42), 0], shorten=True)
+
+            def chosen(*args):
+                popup.dismiss()
+                if is_dir:
+                    action = partial(self.show_storage_browser, mode, path)
+                else:
+                    action = partial(self.use_storage_file, mode, path)
+                Clock.schedule_once(lambda dt: action(), 0)
+
+            row.bind(on_release=chosen)
+            box.add_widget(row)
+
+        if current != root:
+            add_row("arrow-up", "Up one folder", os.path.dirname(current), True)
+        for entry in entries[:300]:
+            add_row("folder" if entry.is_dir() else "file", entry.name,
+                    entry.path, entry.is_dir())
+        popup.open()
+
+    def use_storage_file(self, mode, path):
+        text_types = (".py", ".txt", ".json", ".md", ".csv", ".html", ".css",
+                      ".js", ".kv", ".xml", ".ini", ".log")
+        if mode == "open":
+            if path.lower().endswith(text_types):
+                self.open_file(path)
+                return
+            # Images, sounds and fonts can't be edited: copy them in instead.
+        name = os.path.basename(path)
+        stem, ext = os.path.splitext(name)
+        target = os.path.join(self.workspace, name)
+        number = 1
+        while os.path.exists(target):  # never overwrite
+            target = os.path.join(self.workspace, "%s_%d%s" % (stem, number, ext))
+            number += 1
+        try:
+            shutil.copyfile(path, target)
+        except OSError as exc:
+            self.show_message("Could not import file", str(exc))
+            return
+        self.show_message(
+            "File imported",
+            "Saved in %s. In your code, use the name \"%s\"."
+            % (friendly_path(self.workspace), os.path.basename(target)))
 
     def make_file_row(self, name, path, size, mtime):
         row = BoxLayout(size_hint_y=None, height=dp(56), spacing=dp(4))
